@@ -5,6 +5,7 @@ export interface AttachmentInfo {
   filename: string;
   sizeKb: number;
   contentType: string;
+  disposition?: string;
 }
 
 export interface EmailItem {
@@ -96,11 +97,25 @@ export async function fetchEmails(): Promise<EmailItem[]> {
     console.log(`\n🔍 Will scan ${foldersToScan.length} folder(s):`);
     foldersToScan.forEach(f => console.log(`   → "${f.path}"`));
 
-    // ── Step 2: Date range — midnight yesterday to now ───────────────────
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    yesterday.setHours(0, 0, 0, 0);
-    console.log(`\n📅 Fetching emails since: ${yesterday.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST\n`);
+    // ── Step 2: Strict yesterday window in IST (00:00 to 23:59:59) ───────
+    const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+    const nowUtcMs = Date.now();
+    const nowIstMs = nowUtcMs + IST_OFFSET_MS;
+    const nowIst = new Date(nowIstMs);
+    const y = nowIst.getUTCFullYear();
+    const m = nowIst.getUTCMonth();
+    const d = nowIst.getUTCDate();
+
+    // today 00:00 IST converted to UTC instant
+    const todayStartUtcMs = Date.UTC(y, m, d, 0, 0, 0, 0) - IST_OFFSET_MS;
+    const yesterdayStart = new Date(todayStartUtcMs - 24 * 60 * 60 * 1000);
+    const todayStart = new Date(todayStartUtcMs);
+
+    console.log(
+      `\n📅 Fetching emails for STRICT yesterday only: ` +
+      `${yesterdayStart.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST ` +
+      `to ${new Date(todayStart.getTime() - 1).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST\n`
+    );
 
     let globalIndex = 1;
 
@@ -116,7 +131,7 @@ export async function fetchEmails(): Promise<EmailItem[]> {
         const status = await client.status(folder.path, { messages: true, unseen: true });
         console.log(`   Total messages in folder: ${status.messages ?? 'unknown'} | Unseen: ${status.unseen ?? 'unknown'}`);
 
-        for await (const message of client.fetch({ since: yesterday }, {
+        for await (const message of client.fetch({ since: yesterdayStart, before: todayStart }, {
           envelope: true,
           source: true,
         })) {
@@ -163,12 +178,13 @@ export async function fetchEmails(): Promise<EmailItem[]> {
             .filter(att => {
               const ct = att.contentType || '';
               // Keep only real documents — exclude inline images
-              return !ct.startsWith('image/') || att.disposition === 'attachment';
+              return !ct.startsWith('image/') || att.contentDisposition === 'attachment';
             })
             .map(att => ({
               filename:    att.filename || `attachment.${att.contentType?.split('/')[1] || 'bin'}`,
               sizeKb:      Math.round((att.size || 0) / 1024 * 10) / 10,
               contentType: att.contentType || 'application/octet-stream',
+              disposition: att.contentDisposition,
             }));
 
           // ── Per-email console log ──────────────────────────────────────
