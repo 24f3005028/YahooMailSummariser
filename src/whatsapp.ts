@@ -4,6 +4,23 @@ import qrcode from "qrcode-terminal";
 import { fetchEmails } from "./email";
 import { buildDigest, chat } from "./ai";
 
+// ── Suppress Baileys Signal-session internal logs ────────────────────────
+// Baileys’ libsignal implementation calls console.log with “Closing session:”
+// and dumps the full SessionEntry object on every sent message.  We patch
+// console.log once here to filter those out.  All other output is unaffected.
+const _origLog = console.log.bind(console);
+console.log = (...args: any[]) => {
+  const first = typeof args[0] === 'string' ? args[0] : '';
+  // Drop the noisy Baileys internal lines
+  if (
+    first.startsWith('Closing session:') ||
+    first.startsWith('closed session') ||
+    first.startsWith('set session') ||
+    first.startsWith('get session')
+  ) return;
+  _origLog(...args);
+};
+
 const RECIPIENTS = (process.env.RECIPIENTS || '').split(',').map(s => s.trim()).filter(Boolean);
 
 let sock: ReturnType<typeof makeWASocket> | null = null;
@@ -27,24 +44,23 @@ export async function connectWhatsApp() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      console.log("\n📱 Scan this QR code in WhatsApp → Linked Devices:");
+      _origLog("\n📱 Scan this QR code in WhatsApp → Linked Devices:");
       qrcode.generate(qr, { small: true });
     }
 
     if (connection === "close") {
       _connected = false;
       const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
       if (statusCode === DisconnectReason.loggedOut) {
-        console.log("❌ WhatsApp logged out. Delete the auth_state/ folder and restart to re-scan QR.");
+        _origLog("❌ WhatsApp logged out. Delete auth_state/ and restart to re-scan QR.");
       } else {
-        console.log(`⚠️  WhatsApp disconnected (code ${statusCode}) — reconnecting...`);
+        _origLog(`⚠️  WhatsApp disconnected (code ${statusCode}) — reconnecting...`);
         connectWhatsApp();
       }
     } else if (connection === "open") {
       _connected = true;
-      console.log("✅ WhatsApp connection opened successfully!");
+      _origLog("✅ WhatsApp connection opened successfully!");
     }
   });
 
@@ -61,7 +77,7 @@ export async function connectWhatsApp() {
 
       const senderPhone = remoteJid.split("@")[0];
       if (RECIPIENTS.length > 0 && !RECIPIENTS.includes(senderPhone)) {
-        console.log(`🚫 Ignored message from unauthorised number: ${senderPhone}`);
+        _origLog(`🚫 Ignored message from unauthorised number: ${senderPhone}`);
         continue;
       }
 
@@ -72,7 +88,7 @@ export async function connectWhatsApp() {
       if (!text) continue;
 
       const cmd = text.toLowerCase().trim();
-      console.log(`📬 Incoming from ${senderPhone}: "${text.substring(0, 60)}"`);
+      _origLog(`📬 Incoming from ${senderPhone}: "${text.substring(0, 60)}"`);
 
       if (cmd === "digest" || cmd === "summary") {
         await sock!.sendMessage(remoteJid, { text: "⏳ Fetching and summarising your emails..." });
@@ -93,16 +109,16 @@ export async function connectWhatsApp() {
 
 export async function broadcast(message: string) {
   if (!sock) {
-    console.warn("⚠️  broadcast() called but WhatsApp socket is not initialised yet.");
+    _origLog("⚠️  broadcast() called but WhatsApp socket not initialised yet.");
     return;
   }
   for (const recipient of RECIPIENTS) {
     const jid = `${recipient}@s.whatsapp.net`;
     try {
       await sock.sendMessage(jid, { text: message });
-      console.log(`📤 Sent digest to ${jid}`);
+      _origLog(`📤 Sent digest to ${jid}`);
     } catch (e) {
-      console.error(`❌ Failed to send to ${jid}:`, e);
+      _origLog(`❌ Failed to send to ${jid}:`, e);
     }
   }
 }
