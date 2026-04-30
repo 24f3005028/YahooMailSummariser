@@ -1,5 +1,5 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
-import { EmailItem } from "./email";
+import { EmailItem, AttachmentInfo } from "./email";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
@@ -95,27 +95,28 @@ export async function buildDigest(emails: EmailItem[]): Promise<string> {
       `   ${String(i + 1).padStart(3)}  ` +
       `${String(e.id).padEnd(6)}  ` +
       `${e.folder.padEnd(14)}  ` +
-      `"${e.subject.substring(0, 50)}"`
+      `"${e.subject.substring(0, 50)}"` +
+      (e.attachments.length > 0 ? `  [${e.attachments.length} attachment(s)]` : '')
     );
   });
   console.log('');
 
   // ── System prompt ──────────────────────────────────────────────────────────
-  // KEY RULE: summaries must be extracted FROM THE BODY (snippet field),
-  // NOT paraphrased from the subject line.
   const systemPrompt = `
 You are an email summarizer for HS Traders, Amritsar — a textile/yarn trading business.
 
-Each email has: id, folder, sender, subject, snippet (first ~500 chars of body), date.
+Each email has: id, folder, sender, subject, snippet (first ~600 chars of body, stripped from
+HTML if necessary), date, hasAttachments (boolean), attachmentNames (comma-separated filenames).
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 IMPORTANCE SCORING
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-9-10 CRITICAL : Bank debits/credits, UPI/NEFT/RTGS/IMPS transactions, legal/tax
-7-8  HIGH      : New orders, supplier invoices, GST notices, insurance maturity
-5-6  IMPORTANT : Account statements, document requests, service confirmations
-3-4  FYI       : Bank feedback surveys, service request updates, webinars, promos
-0-2  SPAM      : Unsolicited bulk mail, phishing, marketing from Bulk folder
+9-10 CRITICAL : Bank debits/credits, UPI/NEFT/RTGS/IMPS transactions, legal/tax notices,
+               invoice receipts, document submission deadlines, overdue payments
+7-8  HIGH      : New orders, supplier invoices, GST matters, insurance premium due, loan/OD alerts
+5-6  IMPORTANT : Account statements, document requests, service confirmations, bank correspondence
+3-4  FYI       : Bank feedback surveys, service request status updates, webinars, informational
+0-2  SPAM      : Unsolicited bulk mail, phishing attempts, promotional marketing
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 SUMMARY RULES — READ CAREFULLY
@@ -123,33 +124,43 @@ SUMMARY RULES — READ CAREFULLY
 
 1. ALWAYS read the snippet (email body) — DO NOT just paraphrase the subject line.
    Subject: "View: Account update for your HDFC Bank A/c"
-   BAD summary → "HDFC Bank account update alert."
-   GOOD summary → "HDFC Debit ₹5,000.00 → Motilal Oswal MF NACH | A/c ***8XXX"
+   BAD summary  → "HDFC Bank account update alert."
+   GOOD summary → "HDFC Debit Rs.5,000 → Motilal Oswal MF NACH | A/c ***1980"
 
-2. For BANK TRANSACTION emails (HDFC InstaAlerts, ICICI Alerts, Kotak, etc.):
-   Extract from body: transaction type (Debit/Credit), exact ₹ amount, merchant/payee,
-   account number (last 4 digits), and date/time if present.
-   Format: "[Bank] [Debit/Credit] ₹[amount] → [payee] | A/c ***[last4]"
-   Example: "HDFC Debit ₹1,500.00 → Amazon Pay | A/c ***8231"
-   Example: "ICICI Credit ₹13,78,163 | Invoice from Vinayak International"
-   Example: "HDFC NACH Debit ₹5,000 → Motilal Oswal MF | A/c ***8XXX"
+2. For BANK TRANSACTION emails (HDFC InstaAlerts, ICICI Alerts, Kotak, NACH mailer):
+   Extract from snippet: transaction type (Debit/Credit), exact amount, merchant/payee,
+   account last 4 digits, date/time if present.
+   Format: "[Bank] [Debit/Credit] Rs.[amount] -> [payee] | A/c ***[last4] | [date]"
+   Examples:
+   - "HDFC Debit Rs.1,500 -> Amazon Pay | A/c ***8231 | 30-Apr"
+   - "HDFC NACH Debit Rs.5,000 -> Motilal Oswal MF | A/c ***1980 | 28-Apr"
+   - "ICICI Credit Rs.13,78,163 | Vinayak International | A/c ***XXXX"
 
 3. For INVOICE emails:
-   Extract: vendor name, invoice amount, invoice number if present.
-   Format: "Invoice ₹[amount] from [vendor] — [inv# if available]"
+   Extract: vendor name, invoice amount, invoice number.
+   Format: "Invoice Rs.[amount] from [vendor] — Inv# [number] | [date]"
 
 4. For ACCOUNT STATEMENTS:
-   Extract: bank, account, period, opening/closing balance if present.
-   Format: "HDFC Statement Apr 2026 | A/c ***8XXX | Bal: ₹X,XX,XXX"
+   Extract: bank, account last 4, period, closing balance if visible.
+   Format: "[Bank] Statement [period] | A/c ***[last4] | Bal: Rs.[X] if available"
 
-5. For INSURANCE/POLICY emails:
-   Extract: policy number, type, premium amount or maturity value.
+5. For DOCUMENT SUBMISSION / BANK CORRESPONDENCE:
+   Extract: what documents are due, deadline date, contact person/branch.
 
-6. For FYI/SPAM: one short line is fine. Do not over-explain.
+6. For INSURANCE / POLICY emails:
+   Extract: policy number, type, premium amount or due date.
 
-7. detailed_summary — provide ONLY for CRITICAL and HIGH emails:
-   2-3 sentences with all key figures from the body (amounts, dates, merchant, reference no).
-   Leave blank ("") for IMPORTANT/FYI/SPAM.
+7. For FYI/SPAM: one short, factual line is sufficient.
+
+8. detailed_summary — provide ONLY for CRITICAL and HIGH emails:
+   2-3 sentences covering all key figures from the body: amounts, dates, merchant,
+   reference/invoice numbers, account numbers, action required.
+   Leave as empty string ("") for IMPORTANT / FYI / SPAM.
+
+9. Attachments — if hasAttachments is true, note it in the summary:
+   Append " | Attachment: [filename]" to the summary line.
+   This is important — attachments cannot be forwarded via WhatsApp so the user
+   must open the original email to access the document.
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT FORMAT
@@ -169,12 +180,14 @@ Return ONLY raw JSON — no markdown fences, no explanation:
 `;
 
   const payload = JSON.stringify(emails.map(e => ({
-    id:      e.id,
-    folder:  e.folder,
-    sender:  e.sender,
-    subject: e.subject,
-    snippet: e.snippet,   // ← this is the first 500 chars of body — USE THIS
-    date:    e.date ?? '',
+    id:              e.id,
+    folder:          e.folder,
+    sender:          e.sender,
+    subject:         e.subject,
+    snippet:         e.snippet,
+    date:            e.date ?? '',
+    hasAttachments:  e.attachments.length > 0,
+    attachmentNames: e.attachments.map(a => a.filename).join(', '),
   })));
 
   try {
@@ -207,44 +220,78 @@ Return ONLY raw JSON — no markdown fences, no explanation:
     const spam      = enriched.filter(e => e.category === 'spam');
     console.log(`\n   🔴 ${critical.length} crit/high  🔵 ${important.length} important  ⚪ ${fyi.length} fyi  🗑️ ${spam.length} spam\n`);
 
-    // ── WhatsApp message ────────────────────────────────────────────────────
+    // ── WhatsApp message — professional, no emojis ──────────────────────────
     const day = new Date().toLocaleDateString('en-IN', {
-      weekday: 'long', day: 'numeric', month: 'long', timeZone: 'Asia/Kolkata'
+      weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+      timeZone: 'Asia/Kolkata',
     });
-    let d = `📊 *Daily Email Digest*\n_${day}_\n\n`;
-    d += `📨 *${emails.length} emails* | 🔴 ${critical.length} priority | 🗑️ ${spam.length} spam\n\n`;
+    const time = new Date().toLocaleTimeString('en-IN', {
+      hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata', hour12: true,
+    });
+
+    let d = `*DAILY EMAIL DIGEST*\n`;
+    d += `${day} — Generated ${time} IST\n\n`;
+    d += `${emails.length} emails scanned | ${critical.length} priority | ${spam.length} spam ignored\n`;
 
     if (critical.length > 0) {
-      d += '🔴 *CRITICAL / HIGH*\n' + '━'.repeat(28) + '\n';
-      critical.forEach(e => {
-        d += `🔘 *${e.summary}*\n`;
-        if (e.detailed_summary) d += `${e.detailed_summary}\n`;
+      d += `\n--- CRITICAL / HIGH PRIORITY ---\n`;
+      critical.forEach((e, i) => {
+        d += `\n${i + 1}. *${e.summary}*\n`;
+        if (e.detailed_summary) {
+          d += `   ${e.detailed_summary}\n`;
+        }
+        if (e.attachments && e.attachments.length > 0) {
+          e.attachments.forEach(att => {
+            d += `   [ATTACHMENT: ${att.filename} — ${att.sizeKb} KB — open email to access document]\n`;
+          });
+        }
+      });
+    }
+
+    if (important.length > 0) {
+      d += `\n--- IMPORTANT ---\n`;
+      important.forEach((e, i) => {
+        d += `${critical.length + i + 1}. ${e.summary}`;
+        if (e.attachments && e.attachments.length > 0) {
+          d += ` [${e.attachments.length} attachment(s) — open email]`;
+        }
         d += '\n';
       });
     }
-    if (important.length > 0) {
-      d += '🔵 *IMPORTANT*\n';
-      important.forEach(e => { d += `• ${e.summary}\n`; });
-      d += '\n';
-    }
+
     if (fyi.length > 0) {
-      d += '⚪ *FYI*\n';
-      fyi.forEach(e => { d += `• ${e.summary}\n`; });
-      d += '\n';
+      d += `\n--- FYI ---\n`;
+      fyi.forEach(e => {
+        d += `- ${e.summary}\n`;
+      });
     }
-    if (spam.length > 0) d += `🗑️ _${spam.length} spam/bulk ignored_\n`;
+
+    const totalSkipped = enriched.length - critical.length - important.length - fyi.length;
+    if (spam.length > 0 || totalSkipped > 0) {
+      d += `\n--- SKIPPED ---\n`;
+      if (spam.length > 0) d += `${spam.length} spam/bulk email(s) not shown.\n`;
+      const otherFyi = enriched.filter(e => e.category === 'fyi').length - fyi.length;
+      if (otherFyi > 0) d += `${otherFyi} additional FYI email(s) not shown.\n`;
+    }
 
     return d.trim();
 
   } catch (err) {
     console.error('🚨 All AI models failed — plain fallback.', (err as Error)?.message);
     const fb: ScoredEmail[] = emails.map(e => ({
-      ...e, importance: 5, category: 'fyi' as const, summary: e.subject
+      ...e, importance: 5, category: 'fyi' as const, summary: e.subject,
+      detailed_summary: '',
     }));
     setEmailCache(fb);
-    let d = `📊 *Daily Email Digest (AI unavailable)*\n\n📨 ${emails.length} emails:\n\n`;
-    fb.slice(0, 15).forEach((e, i) => { d += `${i+1}. *${e.subject}*\n   _${e.sender}_\n\n`; });
-    if (emails.length > 15) d += `_...and ${emails.length - 15} more_\n`;
+    let d = `*DAILY EMAIL DIGEST (AI unavailable)*\n\n${emails.length} emails:\n\n`;
+    fb.slice(0, 15).forEach((e, i) => {
+      d += `${i + 1}. *${e.subject}*\n   ${e.sender}\n`;
+      if (e.attachments.length > 0) {
+        d += `   [Attachment: ${e.attachments.map(a => a.filename).join(', ')}]\n`;
+      }
+      d += '\n';
+    });
+    if (emails.length > 15) d += `...and ${emails.length - 15} more.\n`;
     return d.trim();
   }
 }
@@ -255,16 +302,24 @@ export async function chat(phoneNumber: string, userMessage: string): Promise<st
   const history = chatHistory.get(phoneNumber)!;
 
   const ctx = emailCache.length > 0
-    ? emailCache.map(e =>
-        `[${e.category.toUpperCase()}] ${e.subject} | From: ${e.sender} | ` +
-        `Summary: ${e.summary}${e.detailed_summary ? ' | ' + e.detailed_summary : ''}`
-      ).join('\n')
+    ? emailCache.map(e => {
+        const attNote = e.attachments?.length > 0
+          ? ` | Attachments: ${e.attachments.map(a => a.filename).join(', ')}`
+          : '';
+        return (
+          `[${e.category.toUpperCase()}] ${e.subject} | From: ${e.sender} | ` +
+          `Summary: ${e.summary}` +
+          (e.detailed_summary ? ` | ${e.detailed_summary}` : '') +
+          attNote
+        );
+      }).join('\n')
     : 'No emails loaded yet — ask user to trigger a digest first.';
 
   const sys =
     `You are a helpful assistant for HS Traders, Amritsar (textile/yarn business).\n` +
     `Here are the emails processed today:\n${ctx}\n\n` +
-    `Answer in BOTH English and Hindi (Devanagari). Be specific — include ₹ amounts, dates, names.`;
+    `Answer in BOTH English and Hindi (Devanagari). Be specific — include Rs. amounts, dates, names.\n` +
+    `If the user asks about an attachment, remind them they need to open the original email to access it.`;
 
   const chatCtx = [
     { role: 'user',  parts: [{ text: sys }] },

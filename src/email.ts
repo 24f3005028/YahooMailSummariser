@@ -1,6 +1,12 @@
 import { ImapFlow, ListResponse } from 'imapflow';
 import { simpleParser, ParsedMail } from 'mailparser';
 
+export interface AttachmentInfo {
+  filename: string;
+  sizeKb: number;
+  contentType: string;
+}
+
 export interface EmailItem {
   id: number;
   folder: string;
@@ -8,6 +14,7 @@ export interface EmailItem {
   subject: string;
   snippet: string;
   date?: string;
+  attachments: AttachmentInfo[];
 }
 
 // Folders to ALWAYS skip — no useful mail here
@@ -16,6 +23,35 @@ const SKIP_FOLDERS = new Set([
   'Trash', 'Deleted Messages', 'Deleted Items',
   'Archive', 'Outbox',
 ]);
+
+/**
+ * Strip HTML tags to extract readable plain text.
+ * Used as fallback when an email has no text/plain part (e.g. HDFC InstaAlerts,
+ * ICICI transaction confirmations — both are HTML-only emails).
+ */
+function stripHtml(html: string): string {
+  return html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<\/div>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&rsquo;/gi, "'")
+    .replace(/&lsquo;/gi, "'")
+    .replace(/[ \t]{2,}/g, ' ')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l.length > 0)
+    .join('\n')
+    .trim();
+}
 
 export async function fetchEmails(): Promise<EmailItem[]> {
   const client = new ImapFlow({
@@ -48,8 +84,8 @@ export async function fetchEmails(): Promise<EmailItem[]> {
 
     // Filter to selectable, non-skipped folders
     const foldersToScan = allFolders.filter(f =>
-      !f.flags?.has('\\Noselect') &&           // can't SELECT virtual folders
-      !SKIP_FOLDERS.has(f.name) &&              // skip drafts/sent/trash etc
+      !f.flags?.has('\\Noselect') &&
+      !SKIP_FOLDERS.has(f.name) &&
       !f.name.toLowerCase().includes('draft') &&
       !f.name.toLowerCase().includes('sent') &&
       !f.name.toLowerCase().includes('trash') &&
@@ -77,7 +113,6 @@ export async function fetchEmails(): Promise<EmailItem[]> {
       let folderCount = 0;
 
       try {
-        // Check how many messages exist total first
         const status = await client.status(folder.path, { messages: true, unseen: true });
         console.log(`   Total messages in folder: ${status.messages ?? 'unknown'} | Unseen: ${status.unseen ?? 'unknown'}`);
 
@@ -106,17 +141,50 @@ export async function fetchEmails(): Promise<EmailItem[]> {
             || message.envelope?.date?.toISOString()
             || '';
 
-          let bodyText = parsed.text || '';
-          if (bodyText.length > 3000) bodyText = bodyText.substring(0, 3000);
-          const snippet = bodyText.substring(0, 500);
+          // ── Body extraction ────────────────────────────────────────────
+          // Priority: text/plain → stripped HTML → empty string
+          // HDFC InstaAlerts and ICICI transaction emails are HTML-only,
+          // so parsed.text is empty for those. The HTML fallback captures
+          // the transaction details (amount, A/c number, merchant).
+          let bodyText = '';
+          if (parsed.text && parsed.text.trim().length > 10) {
+            bodyText = parsed.text;
+          } else if (parsed.html && parsed.html.trim().length > 0) {
+            bodyText = stripHtml(parsed.html);
+            console.log(`   ℹ️  UID ${message.uid} — no plain text, used HTML fallback (${bodyText.length} chars after strip)`);
+          }
 
-          // ── Per-email console log ─────────────────────────────────────
+          if (bodyText.length > 3000) bodyText = bodyText.substring(0, 3000);
+          const snippet = bodyText.substring(0, 600);
+
+          // ── Attachment extraction ──────────────────────────────────────
+          const attachments: AttachmentInfo[] = (parsed.attachments || [])
+            .filter(att => att.size && att.size > 0)          // skip inline 1x1 tracking pixels
+            .filter(att => {
+              const ct = att.contentType || '';
+              // Keep only real documents — exclude inline images
+              return !ct.startsWith('image/') || att.disposition === 'attachment';
+            })
+            .map(att => ({
+              filename:    att.filename || `attachment.${att.contentType?.split('/')[1] || 'bin'}`,
+              sizeKb:      Math.round((att.size || 0) / 1024 * 10) / 10,
+              contentType: att.contentType || 'application/octet-stream',
+            }));
+
+          // ── Per-email console log ──────────────────────────────────────
+          const attNote = attachments.length > 0
+            ? ` [${attachments.length} attachment(s): ${attachments.map(a => a.filename).join(', ')}]`
+            : '';
           console.log(
             `   [${String(globalIndex).padStart(3, ' ')}] UID:${String(message.uid).padEnd(6)} ` +
             `| ${folder.path.padEnd(12)} ` +
             `| From: ${sender.substring(0, 30).padEnd(30)} ` +
-            `| Subject: "${subject.substring(0, 55)}"`
+            `| Subject: "${subject.substring(0, 50)}"` +
+            attNote
           );
+          if (snippet.length === 0) {
+            console.warn(`   ⚠️  UID ${message.uid} — body is empty after both plain and HTML extraction`);
+          }
 
           emails.push({
             id: message.uid,
@@ -125,6 +193,7 @@ export async function fetchEmails(): Promise<EmailItem[]> {
             subject,
             snippet,
             date: dateStr,
+            attachments,
           });
 
           folderCount++;
@@ -134,7 +203,6 @@ export async function fetchEmails(): Promise<EmailItem[]> {
         console.log(`   ✅ Done — ${folderCount} email(s) fetched from "${folder.path}"`);
 
       } catch (err: any) {
-        // Non-fatal: log clearly and move on
         if (err?.mailboxMissing) {
           console.warn(`   ⚠️  Folder "${folder.path}" reported missing by server — skipping`);
         } else {
