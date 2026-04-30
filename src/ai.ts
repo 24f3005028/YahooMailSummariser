@@ -3,16 +3,34 @@ import { EmailItem } from "./email";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
-// ── Model fallback chain ───────────────────────────────────────────────────
-// gemini-2.5-pro   → 0 RPM free tier (what caused your 429)
-// gemini-2.0-flash → 15 RPM / 1500 RPD free tier  ✔ USE THIS
-// gemini-1.5-flash → 15 RPM / 1500 RPD free tier  ✔ FALLBACK
-const PRIMARY_MODEL   = 'gemini-2.0-flash';
-const FALLBACK_MODEL  = 'gemini-1.5-flash';
+// ── Model fallback chain (all have free tier in v1beta API) ───────────────
+//  gemini-2.0-flash-lite  → 30 RPM / 1500 RPD  ★ most generous free quota
+//  gemini-2.0-flash       → 15 RPM / 1500 RPD
+//  gemini-1.5-flash-8b    → 15 RPM / 1500 RPD  (NOT “gemini-1.5-flash” — that 404s)
+//
+//  gemini-2.5-pro / gemini-2.5-flash → 0 RPM free tier — NEVER use these
+const MODEL_CHAIN = [
+  'gemini-2.0-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-1.5-flash-8b',
+] as const;
 
-function getModel(modelName: string) {
-  return genAI.getGenerativeModel({ model: modelName });
+function getModel(name: string) {
+  return genAI.getGenerativeModel({ model: name });
 }
+
+// ── Parse retry-after seconds from Gemini 429 error body ─────────────────
+function retryAfterMs(err: any): number {
+  // Error body: "Please retry in 44.075185225s."
+  try {
+    const msg: string = err?.message ?? '';
+    const match = msg.match(/retry in ([\d.]+)s/);
+    if (match) return Math.ceil(parseFloat(match[1])) * 1000;
+  } catch { /* ignore */ }
+  return 5000; // default 5 s
+}
+
+function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
 export interface ScoredEmail extends EmailItem {
   importance: number;
@@ -23,40 +41,46 @@ export interface ScoredEmail extends EmailItem {
 
 export let emailCache: ScoredEmail[] = [];
 export const chatHistory = new Map<string, any[]>();
+export function setEmailCache(emails: ScoredEmail[]) { emailCache = emails; }
 
-export function setEmailCache(emails: ScoredEmail[]) {
-  emailCache = emails;
-}
-
-// ── Parse Gemini JSON response — strips markdown fences ─────────────────
+// ── Strip markdown fences from Gemini JSON response ─────────────────────
 function parseGeminiJSON(raw: string): { scored: any[] } {
   let s = raw.trim();
-  // Strip ```json ... ``` or ``` ... ```
-  const fenceMatch = s.match(/```(?:json)?\s*([\s\S]+?)\s*```/);
-  if (fenceMatch) s = fenceMatch[1].trim();
+  const fence = s.match(/```(?:json)?\s*([\s\S]+?)\s*```/);
+  if (fence) s = fence[1].trim();
   return JSON.parse(s);
 }
 
-// ── Call Gemini with automatic model fallback ────────────────────────
+// ── Call Gemini — 3-tier fallback + respect retry-after on 429 ───────────
 async function callWithFallback(prompt: string, payload: string): Promise<string> {
-  for (const modelName of [PRIMARY_MODEL, FALLBACK_MODEL]) {
+  for (const modelName of MODEL_CHAIN) {
     try {
-      console.log(`🤖 Calling Gemini model: ${modelName}`);
-      const model = getModel(modelName);
-      const result = await model.generateContent([prompt, payload]);
-      const text = result.response.text();
-      console.log(`   ✅ ${modelName} responded (${text.length} chars)`);
+      console.log(`🤖 Trying model: ${modelName}`);
+      const result = await getModel(modelName).generateContent([prompt, payload]);
+      const text   = result.response.text();
+      console.log(`   ✅ ${modelName} OK (${text.length} chars)`);
       return text;
     } catch (err: any) {
       const status = err?.status ?? err?.statusCode;
-      if (status === 429 || status === 503) {
-        console.warn(`   ⚠️  ${modelName} returned ${status} — trying next model...`);
-        continue;   // try fallback
+
+      if (status === 404) {
+        // Model not available in this API version — skip immediately
+        console.warn(`   ⚠️  ${modelName} → 404 Not Found — skipping`);
+        continue;
       }
-      throw err;    // unexpected error — don’t swallow
+
+      if (status === 429 || status === 503) {
+        const wait = retryAfterMs(err);
+        console.warn(`   ⏳ ${modelName} rate-limited (${status}) — waiting ${(wait/1000).toFixed(1)}s then next model...`);
+        await sleep(wait);
+        continue;
+      }
+
+      // Any other error — surface it, don’t silently swallow
+      throw err;
     }
   }
-  throw new Error('All Gemini models exhausted (rate limits hit on all).');
+  throw new Error('All Gemini models exhausted (rate limits / 404 on all).');
 }
 
 // ── Main digest builder ────────────────────────────────────────────────
@@ -68,13 +92,12 @@ export async function buildDigest(emails: EmailItem[]): Promise<string> {
 
   console.log(`\n🤖 Building AI digest for ${emails.length} email(s)...`);
 
-  // Print a quick table of everything going to AI
   console.log('\n📋 Emails being sent to Gemini:');
   console.log('   #    UID    Folder          Subject');
   console.log('   ' + '-'.repeat(80));
   emails.forEach((e, i) => {
     console.log(
-      `   ${String(i+1).padStart(3)}  ` +
+      `   ${String(i + 1).padStart(3)}  ` +
       `${String(e.id).padEnd(6)}  ` +
       `${e.folder.padEnd(14)}  ` +
       `"${e.subject.substring(0, 50)}"`
@@ -84,31 +107,28 @@ export async function buildDigest(emails: EmailItem[]): Promise<string> {
 
   const systemPrompt = `
 You are an email summarizer for HS Traders, Amritsar — a textile/yarn trading firm.
-Score importance based on this rubric:
-9-10 CRITICAL: bank alerts, UPI transactions, legal, urgent orders
-7-8  HIGH:     new orders, supplier quotes, GST notices
-5-6  IMPORTANT: shipping updates, business newsletters
-3-4  FYI:      promos, general notifications
-0-2  SPAM:     phishing, unsolicited bulk mail, Bulk Mail folder items
+Score importance:
+9-10 CRITICAL: bank alerts, UPI/NEFT/RTGS transactions, legal, urgent business orders
+7-8  HIGH:     new orders, supplier quotes, GST notices, invoice received
+5-6  IMPORTANT: shipping updates, account statements, business newsletters
+3-4  FYI:      promos, feedback requests, general notifications
+0-2  SPAM:     phishing, unsolicited bulk mail, folder=Bulk emails
 
-Return pure JSON (no markdown) containing a \`scored\` array:
+Return ONLY raw JSON (no markdown fences, no explanation):
 {
   "scored": [
     {
-      "id": 123,
-      "importance": 9,
-      "category": "critical",
-      "summary": "SBI: ₹45,000 credited",
-      "detailed_summary": "Payment of ₹45,000 received from Sharma Textiles."
+      "id": <number matching input id>,
+      "importance": <0-10>,
+      "category": "critical|high|important|fyi|spam",
+      "summary": "<one concise line>",
+      "detailed_summary": "<2-3 sentences with amounts/dates, HIGH+CRITICAL only>"
     }
   ]
 }
-For HIGH and CRITICAL: provide \`detailed_summary\` (2-3 sentences with key figures).
-For FYI/IMPORTANT: provide only \`summary\` (1 short line).
-For SPAM: just provide \`summary\` = \"[SPAM] \" + subject.
 `;
 
-  const emailsPayload = JSON.stringify(emails.map(e => ({
+  const payload = JSON.stringify(emails.map(e => ({
     id:      e.id,
     folder:  e.folder,
     sender:  e.sender,
@@ -118,147 +138,125 @@ For SPAM: just provide \`summary\` = \"[SPAM] \" + subject.
   })));
 
   try {
-    const responseText = await callWithFallback(systemPrompt, emailsPayload);
-    let parsed: { scored: any[] };
+    const raw = await callWithFallback(systemPrompt, payload);
 
+    let parsed: { scored: any[] };
     try {
-      parsed = parseGeminiJSON(responseText);
-    } catch (parseErr) {
-      console.error('❌ Failed to parse Gemini JSON:\n', responseText.substring(0, 500));
+      parsed = parseGeminiJSON(raw);
+    } catch {
+      console.error('❌ JSON parse failed. Raw response (first 600 chars):\n', raw.substring(0, 600));
       throw new Error('JSON parse failure');
     }
 
     const scoredMap = new Map(parsed.scored.map((s: any) => [s.id, s]));
-
-    const enrichedEmails: ScoredEmail[] = emails.map(e => {
-      const scoreData = scoredMap.get(e.id);
-      if (scoreData) return { ...e, ...scoreData };
-      return { ...e, importance: 5, category: 'fyi', summary: e.subject };
+    const enriched: ScoredEmail[] = emails.map(e => {
+      const s = scoredMap.get(e.id);
+      return s ? { ...e, ...s } : { ...e, importance: 5, category: 'fyi' as const, summary: e.subject };
     });
+    setEmailCache(enriched);
 
-    setEmailCache(enrichedEmails);
-
-    // ── Log the scoring results ─────────────────────────────────────────
+    // ── Scoring summary log ───────────────────────────────────────────────
+    const emo: Record<string, string> = { critical:'🔴', high:'🟡', important:'🔵', fyi:'⚪', spam:'🗑️' };
     console.log('\n📊 AI scoring results:');
-    const catEmoji: Record<string, string> = {
-      critical: '🔴', high: '🟡', important: '🔵', fyi: '⚪', spam: '🗑️'
-    };
-    enrichedEmails.forEach(e => {
-      console.log(
-        `   ${catEmoji[e.category] ?? '❓'} [${String(e.importance).padEnd(2)}] ` +
-        `${e.category.padEnd(9)} | "${e.subject.substring(0, 50)}"`
-      );
-    });
-
-    const critical  = enrichedEmails.filter(e => ['critical', 'high'].includes(e.category));
-    const important = enrichedEmails.filter(e => e.category === 'important');
-    const fyi       = enrichedEmails.filter(e => e.category === 'fyi').slice(0, 6);
-    const spam      = enrichedEmails.filter(e => e.category === 'spam');
-
-    console.log(
-      `\n   Summary → 🔴 ${critical.length} critical/high  ` +
-      `🔵 ${important.length} important  ` +
-      `⚪ ${fyi.length} fyi  ` +
-      `🗑️ ${spam.length} spam\n`
+    enriched.forEach(e =>
+      console.log(`   ${emo[e.category]??'❓'} [${String(e.importance).padEnd(2)}] ${e.category.padEnd(9)} | "${e.subject.substring(0, 55)}"`)
     );
 
-    // ── Build WhatsApp message ──────────────────────────────────────────
-    let digest = `📊 *Daily Email Digest*\n_${new Date().toLocaleDateString('en-IN', { weekday:'long', day:'numeric', month:'long', timeZone:'Asia/Kolkata' })}_\n\n`;
-    digest += `📨 *${emails.length} emails* fetched | 🔴 ${critical.length} priority | 🗑️ ${spam.length} spam\n\n`;
+    const critical  = enriched.filter(e => ['critical','high'].includes(e.category));
+    const important = enriched.filter(e => e.category === 'important');
+    const fyi       = enriched.filter(e => e.category === 'fyi').slice(0, 6);
+    const spam      = enriched.filter(e => e.category === 'spam');
+    console.log(`\n   🔴 ${critical.length} crit/high  🔵 ${important.length} important  ⚪ ${fyi.length} fyi  🗑️ ${spam.length} spam\n`);
+
+    // ── WhatsApp digest text ────────────────────────────────────────────
+    const day = new Date().toLocaleDateString('en-IN', { weekday:'long', day:'numeric', month:'long', timeZone:'Asia/Kolkata' });
+    let d = `📊 *Daily Email Digest*\n_${day}_\n\n`;
+    d += `📨 *${emails.length} emails* | 🔴 ${critical.length} priority | 🗑️ ${spam.length} spam\n\n`;
 
     if (critical.length > 0) {
-      digest += '🔴 *CRITICAL / HIGH PRIORITY*\n' + '━'.repeat(28) + '\n';
+      d += '🔴 *CRITICAL / HIGH*\n━'.repeat(1) + '━'.repeat(27) + '\n';
       critical.forEach(e => {
-        digest += `🔘 *${e.summary}*\n`;
-        if (e.detailed_summary) digest += `${e.detailed_summary}\n`;
-        digest += '\n';
+        d += `🔘 *${e.summary}*\n`;
+        if (e.detailed_summary) d += `${e.detailed_summary}\n`;
+        d += '\n';
       });
     }
-
     if (important.length > 0) {
-      digest += '🔵 *IMPORTANT*\n';
-      important.forEach(e => { digest += `• ${e.summary}\n`; });
-      digest += '\n';
+      d += '🔵 *IMPORTANT*\n';
+      important.forEach(e => { d += `• ${e.summary}\n`; });
+      d += '\n';
     }
-
     if (fyi.length > 0) {
-      digest += '⚪ *FYI*\n';
-      fyi.forEach(e => { digest += `• ${e.summary}\n`; });
-      digest += '\n';
+      d += '⚪ *FYI*\n';
+      fyi.forEach(e => { d += `• ${e.summary}\n`; });
+      d += '\n';
     }
+    if (spam.length > 0) d += `🗑️ _${spam.length} spam/bulk ignored_\n`;
 
-    if (spam.length > 0) {
-      digest += `🗑️ _${spam.length} spam/bulk emails ignored_\n`;
-    }
-
-    return digest.trim();
+    return d.trim();
 
   } catch (err) {
-    console.error('❌ Gemini digest failed completely, using plain fallback.', (err as Error)?.message);
+    console.error('🚨 All AI models failed. Sending plain fallback digest.', (err as Error)?.message);
+    const fb: ScoredEmail[] = emails.map(e => ({ ...e, importance: 5, category: 'fyi' as const, summary: e.subject }));
+    setEmailCache(fb);
 
-    const enrichedFallback: ScoredEmail[] = emails.map(e => ({
-      ...e, importance: 5, category: 'fyi', summary: e.subject
-    }));
-    setEmailCache(enrichedFallback);
-
-    let digest = `📊 *Daily Email Digest (AI unavailable)*\n\n`;
-    digest += `📨 ${emails.length} emails received yesterday:\n\n`;
-    enrichedFallback.slice(0, 15).forEach((e, i) => {
-      digest += `${i + 1}. *${e.subject}*\n   _${e.sender}_\n\n`;
-    });
-    if (emails.length > 15) {
-      digest += `_...and ${emails.length - 15} more_\n`;
-    }
-    return digest.trim();
+    let d = `📊 *Daily Email Digest (AI unavailable)*\n\n📨 ${emails.length} emails from yesterday:\n\n`;
+    fb.slice(0, 15).forEach((e, i) => { d += `${i+1}. *${e.subject}*\n   _${e.sender}_\n\n`; });
+    if (emails.length > 15) d += `_...and ${emails.length - 15} more_\n`;
+    return d.trim();
   }
 }
 
-// ── Conversational chat using cached emails as context ─────────────────
+// ── Conversational chat ───────────────────────────────────────────────────────
 export async function chat(phoneNumber: string, userMessage: string): Promise<string> {
   if (!chatHistory.has(phoneNumber)) chatHistory.set(phoneNumber, []);
   const history = chatHistory.get(phoneNumber)!;
 
-  const contextStr = emailCache.length > 0
+  const ctx = emailCache.length > 0
     ? emailCache.map(e =>
-        `[${e.category.toUpperCase()}] Subject: ${e.subject} | From: ${e.sender} | Summary: ${e.summary}${e.detailed_summary ? ' | Detail: ' + e.detailed_summary : ''}`
+        `[${e.category.toUpperCase()}] Subject: ${e.subject} | From: ${e.sender} | ` +
+        `Summary: ${e.summary}${e.detailed_summary ? ' | Detail: ' + e.detailed_summary : ''}`
       ).join('\n')
-    : 'No emails loaded yet. Tell the user to trigger a digest first.';
+    : 'No emails loaded. Ask the user to trigger a digest first.';
 
-  const systemPrompt =
-    `You are a helpful assistant for HS Traders, Amritsar (textile/yarn business).\n` +
-    `Here are the recent emails:\n${contextStr}\n\n` +
-    `Answer in both English and Hindi (Devanagari). Be concise and specific.`;
+  const sys = `You are a helpful assistant for HS Traders, Amritsar (textile/yarn).
+Recent emails:
+${ctx}
 
-  const historyForChat = [
-    { role: 'user',  parts: [{ text: systemPrompt }] },
-    { role: 'model', parts: [{ text: 'Samajh gaya. Kya chahiye aapko?' }] },
-    ...history.slice(-18),  // last 18 turns (9 exchanges)
+Answer in BOTH English and Hindi (Devanagari). Be concise and specific with amounts/dates.`;
+
+  const chatCtx = [
+    { role: 'user',  parts: [{ text: sys }] },
+    { role: 'model', parts: [{ text: 'Samajh gaya. Batao kya jaanna hai?' }] },
+    ...history.slice(-18),
   ];
 
-  console.log(`💬 Chat request from ${phoneNumber}: "${userMessage.substring(0, 60)}"`);
+  console.log(`💬 Chat [${phoneNumber}]: "${userMessage.substring(0, 70)}"`);
 
-  for (const modelName of [PRIMARY_MODEL, FALLBACK_MODEL]) {
+  for (const modelName of MODEL_CHAIN) {
     try {
-      const model = getModel(modelName);
-      const session = model.startChat({ history: historyForChat });
+      const session = getModel(modelName).startChat({ history: chatCtx });
       const result  = await session.sendMessage(userMessage);
       const reply   = result.response.text();
 
-      history.push({ role: 'user',  parts: [{ text: userMessage }] });
-      history.push({ role: 'model', parts: [{ text: reply }] });
+      history.push({ role:'user',  parts:[{ text: userMessage }] });
+      history.push({ role:'model', parts:[{ text: reply }] });
       if (history.length > 20) history.splice(0, history.length - 20);
 
-      console.log(`   ✅ Chat reply (${modelName}): ${reply.substring(0, 80)}...`);
+      console.log(`   ✅ Reply (${modelName}, ${reply.length} chars)`);
       return reply;
     } catch (err: any) {
       const status = err?.status ?? err?.statusCode;
+      if (status === 404) { console.warn(`   ⚠️  ${modelName} 404 — skip`); continue; }
       if (status === 429 || status === 503) {
-        console.warn(`   ⚠️  ${modelName} rate limited for chat, trying fallback...`);
+        const wait = retryAfterMs(err);
+        console.warn(`   ⏳ ${modelName} rate-limited — waiting ${(wait/1000).toFixed(1)}s...`);
+        await sleep(wait);
         continue;
       }
       console.error('Chat error:', err?.message ?? err);
-      return 'Sorry, I am having trouble answering right now. Please try again in a moment.';
+      return 'Sorry, trouble answering right now. Please try again.';
     }
   }
-  return 'All AI models are currently rate limited. Please try again in a minute.';
+  return 'All AI models rate-limited. Please try again in a minute.';
 }
