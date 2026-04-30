@@ -3,16 +3,26 @@ import { EmailItem } from "./email";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
 
-// ── Model fallback chain (all have free tier in v1beta API) ───────────────
-//  gemini-2.0-flash-lite  → 30 RPM / 1500 RPD  ★ most generous free quota
-//  gemini-2.0-flash       → 15 RPM / 1500 RPD
-//  gemini-1.5-flash-8b    → 15 RPM / 1500 RPD  (NOT “gemini-1.5-flash” — that 404s)
+// ── Model fallback chain ────────────────────────────────────────────────
 //
-//  gemini-2.5-pro / gemini-2.5-flash → 0 RPM free tier — NEVER use these
+//  CONFIRMED from Google AI Studio rate limits dashboard (April 2026)
+//  for this specific project/API key:
+//
+//  ❌ gemini-2.0-flash       →  0 / 0 / 0  (NO quota on free tier)
+//  ❌ gemini-2.0-flash-lite   →  0 / 0 / 0  (NO quota on free tier)
+//  ❌ gemini-1.5-flash        →  404 (deprecated in v1beta)
+//  ❌ gemini-1.5-flash-8b     →  404 (deprecated in v1beta)
+//
+//  ✅ gemini-3.1-flash-lite   → 15 RPM / 250K TPM / 500 RPD  ★ BEST free tier
+//  ✅ gemini-2.5-flash-lite   → 10 RPM / 250K TPM /  20 RPD
+//  ✅ gemini-2.5-flash        →  5 RPM / 250K TPM /  20 RPD
+//  ✅ gemini-3.0-flash        →  5 RPM / 250K TPM /  20 RPD
+//
 const MODEL_CHAIN = [
-  'gemini-2.0-flash-lite',
-  'gemini-2.0-flash',
-  'gemini-1.5-flash-8b',
+  'gemini-3.1-flash-lite',  // 15 RPM, 500 RPD  — most quota by far
+  'gemini-2.5-flash-lite',  // 10 RPM,  20 RPD
+  'gemini-2.5-flash',       //  5 RPM,  20 RPD
+  'gemini-3.0-flash',       //  5 RPM,  20 RPD  — last resort
 ] as const;
 
 function getModel(name: string) {
@@ -21,13 +31,13 @@ function getModel(name: string) {
 
 // ── Parse retry-after seconds from Gemini 429 error body ─────────────────
 function retryAfterMs(err: any): number {
-  // Error body: "Please retry in 44.075185225s."
+  // Error body may contain: "Please retry in 44.075185225s."
   try {
     const msg: string = err?.message ?? '';
     const match = msg.match(/retry in ([\d.]+)s/);
     if (match) return Math.ceil(parseFloat(match[1])) * 1000;
   } catch { /* ignore */ }
-  return 5000; // default 5 s
+  return 5000;
 }
 
 function sleep(ms: number) { return new Promise(r => setTimeout(r, ms)); }
@@ -51,7 +61,7 @@ function parseGeminiJSON(raw: string): { scored: any[] } {
   return JSON.parse(s);
 }
 
-// ── Call Gemini — 3-tier fallback + respect retry-after on 429 ───────────
+// ── Call Gemini — 4-tier fallback + respect retry-after on 429 ──────────
 async function callWithFallback(prompt: string, payload: string): Promise<string> {
   for (const modelName of MODEL_CHAIN) {
     try {
@@ -64,7 +74,6 @@ async function callWithFallback(prompt: string, payload: string): Promise<string
       const status = err?.status ?? err?.statusCode;
 
       if (status === 404) {
-        // Model not available in this API version — skip immediately
         console.warn(`   ⚠️  ${modelName} → 404 Not Found — skipping`);
         continue;
       }
@@ -76,8 +85,7 @@ async function callWithFallback(prompt: string, payload: string): Promise<string
         continue;
       }
 
-      // Any other error — surface it, don’t silently swallow
-      throw err;
+      throw err; // unexpected — surface it
     }
   }
   throw new Error('All Gemini models exhausted (rate limits / 404 on all).');
@@ -155,7 +163,6 @@ Return ONLY raw JSON (no markdown fences, no explanation):
     });
     setEmailCache(enriched);
 
-    // ── Scoring summary log ───────────────────────────────────────────────
     const emo: Record<string, string> = { critical:'🔴', high:'🟡', important:'🔵', fyi:'⚪', spam:'🗑️' };
     console.log('\n📊 AI scoring results:');
     enriched.forEach(e =>
@@ -168,7 +175,6 @@ Return ONLY raw JSON (no markdown fences, no explanation):
     const spam      = enriched.filter(e => e.category === 'spam');
     console.log(`\n   🔴 ${critical.length} crit/high  🔵 ${important.length} important  ⚪ ${fyi.length} fyi  🗑️ ${spam.length} spam\n`);
 
-    // ── WhatsApp digest text ────────────────────────────────────────────
     const day = new Date().toLocaleDateString('en-IN', { weekday:'long', day:'numeric', month:'long', timeZone:'Asia/Kolkata' });
     let d = `📊 *Daily Email Digest*\n_${day}_\n\n`;
     d += `📨 *${emails.length} emails* | 🔴 ${critical.length} priority | 🗑️ ${spam.length} spam\n\n`;
