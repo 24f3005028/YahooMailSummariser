@@ -4,10 +4,13 @@ import qrcode from "qrcode-terminal";
 import { fetchEmails } from "./email";
 import { buildDigest, chat } from "./ai";
 
-// Ensure this contains valid IDs, format: "919XXXXXXXXX"
-const RECIPIENTS = (process.env.RECIPIENTS || '').split(',').map(s => s.trim());
+const RECIPIENTS = (process.env.RECIPIENTS || '').split(',').map(s => s.trim()).filter(Boolean);
 
-let sock: ReturnType<typeof makeWASocket>;
+let sock: ReturnType<typeof makeWASocket> | null = null;
+let _connected = false;
+
+/** Returns true while the Baileys WebSocket is open */
+export function isConnected() { return _connected; }
 
 export async function connectWhatsApp() {
   const { state, saveCreds } = await useMultiFileAuthState("auth_state");
@@ -22,38 +25,33 @@ export async function connectWhatsApp() {
 
   sock.ev.on("connection.update", (update) => {
     const { connection, lastDisconnect, qr } = update;
-    
+
     if (qr) {
-      console.log("Scan this QR code to connect to WhatsApp Web:");
+      console.log("\n📱 Scan this QR code in WhatsApp → Linked Devices:");
       qrcode.generate(qr, { small: true });
     }
 
     if (connection === "close") {
-      const shouldReconnect =
-        (lastDisconnect?.error as any)?.output?.statusCode !==
-        DisconnectReason.loggedOut;
-      
-      console.log(
-        "WhatsApp Connection closed due to ",
-        lastDisconnect?.error,
-        ", reconnecting ",
-        shouldReconnect
-      );
-      
-      if (shouldReconnect) {
-        connectWhatsApp();
+      _connected = false;
+      const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+
+      if (statusCode === DisconnectReason.loggedOut) {
+        console.log("❌ WhatsApp logged out. Delete the auth_state/ folder and restart to re-scan QR.");
       } else {
-        console.log("Logged out. Please delete auth_state folder and restart to scan QR.");
+        console.log(`⚠️  WhatsApp disconnected (code ${statusCode}) — reconnecting...`);
+        connectWhatsApp();
       }
     } else if (connection === "open") {
-      console.log("WhatsApp connection opened successfully!");
+      _connected = true;
+      console.log("✅ WhatsApp connection opened successfully!");
     }
   });
 
   sock.ev.on("creds.update", saveCreds);
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== "notify") return;
 
     for (const msg of messages) {
       if (msg.key.fromMe) continue;
@@ -61,44 +59,50 @@ export async function connectWhatsApp() {
       const remoteJid = msg.key.remoteJid;
       if (!remoteJid) continue;
 
-      const senderPhone = remoteJid.split('@')[0];
+      const senderPhone = remoteJid.split("@")[0];
       if (RECIPIENTS.length > 0 && !RECIPIENTS.includes(senderPhone)) {
-        continue; // unauthorized ignored
+        console.log(`🚫 Ignored message from unauthorised number: ${senderPhone}`);
+        continue;
       }
 
-      const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+      const text =
+        msg.message?.conversation ||
+        msg.message?.extendedTextMessage?.text ||
+        "";
       if (!text) continue;
 
       const cmd = text.toLowerCase().trim();
+      console.log(`📬 Incoming from ${senderPhone}: "${text.substring(0, 60)}"`);
 
-      if (cmd === 'digest' || cmd === 'summary') {
-        await sock.sendMessage(remoteJid, { text: "⏳ Fetching and summarizing your emails..." });
+      if (cmd === "digest" || cmd === "summary") {
+        await sock!.sendMessage(remoteJid, { text: "⏳ Fetching and summarising your emails..." });
         try {
-            const emails = await fetchEmails();
-            const digest = await buildDigest(emails);
-            await sock.sendMessage(remoteJid, { text: digest });
-        } catch(err) {
-            await sock.sendMessage(remoteJid, { text: "Error running digest." });
+          const emails = await fetchEmails();
+          const digest = await buildDigest(emails);
+          await sock!.sendMessage(remoteJid, { text: digest });
+        } catch (err) {
+          await sock!.sendMessage(remoteJid, { text: "❌ Error running digest. Check server logs." });
         }
       } else {
-        // Chat mode
         const reply = await chat(senderPhone, text);
-        await sock.sendMessage(remoteJid, { text: reply });
+        await sock!.sendMessage(remoteJid, { text: reply });
       }
     }
   });
 }
 
 export async function broadcast(message: string) {
-    if (!sock) return;
-    for (const recipient of RECIPIENTS) {
-        if (!recipient) continue;
-        const jid = `${recipient}@s.whatsapp.net`;
-        try {
-            await sock.sendMessage(jid, { text: message });
-            console.log(`Sent broadcast to ${jid}`);
-        } catch (e) {
-            console.error(`Failed to send to ${jid}`, e);
-        }
+  if (!sock) {
+    console.warn("⚠️  broadcast() called but WhatsApp socket is not initialised yet.");
+    return;
+  }
+  for (const recipient of RECIPIENTS) {
+    const jid = `${recipient}@s.whatsapp.net`;
+    try {
+      await sock.sendMessage(jid, { text: message });
+      console.log(`📤 Sent digest to ${jid}`);
+    } catch (e) {
+      console.error(`❌ Failed to send to ${jid}:`, e);
     }
+  }
 }
